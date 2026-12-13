@@ -1595,6 +1595,35 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
+#if defined(__AVX2__)
+    if (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q4_K) {
+        const int64_t nr0_chunk = ir0_end - ir0_start;
+        const char * src0_rows  = src0_cur + ir0_start * nb01;
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ir1 += 4) {
+            const int M = (int) MIN(4, ir1_end - ir1);
+            const void * ys[4];
+            float * dsts[4];
+            for (int t = 0; t < M; ++t) {
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + t);
+                const int id       = row_mapping.i1;
+                const int64_t i11  = id % ne11;
+                const int64_t i12  = row_mapping.i2;
+                ys[t] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                dsts[t] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2)) + ir0_start;
+            }
+            if (type == GGML_TYPE_IQ4_XS) {
+                ggml_vec_dot_iq4_xs_q8_K_multi(ne00, nr0_chunk, M, src0_rows, nb01, ys, dsts);
+            } else {
+                ggml_vec_dot_q4_K_q8_K_multi(ne00, nr0_chunk, M, src0_rows, nb01, ys, dsts);
+            }
+        }
+        return;
+    }
+#endif
+
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
@@ -1839,7 +1868,7 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t nr1 = cne1;
 
         int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
+        if (nr0 == 1 || nr1 <= 4) {
             chunk_size = 64;
         }
 

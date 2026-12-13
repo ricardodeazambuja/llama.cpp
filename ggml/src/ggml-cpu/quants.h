@@ -70,6 +70,11 @@ void ggml_vec_dot_iq4_nl_q8_0 (int n, float * GGML_RESTRICT s, size_t bs, const 
 void ggml_vec_dot_iq4_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq3_s_q8_K  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+#if defined(__AVX2__)
+void ggml_vec_dot_iq4_xs_q8_K_multi(int n, int64_t nr0, int M, const char * GGML_RESTRICT src0_rows, size_t nb01, const void * const * ys, float * const * dsts);
+void ggml_vec_dot_q4_K_q8_K_multi  (int n, int64_t nr0, int M, const char * GGML_RESTRICT src0_rows, size_t nb01, const void * const * ys, float * const * dsts);
+#endif
+
 // Generic implementation
 void quantize_row_q8_0_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void quantize_row_q8_1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
