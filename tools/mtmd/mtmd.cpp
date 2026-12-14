@@ -892,6 +892,21 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // on-demand vision encoder staging (MTMD_ONDEMAND=1): 0 MiB idle VRAM/RAM,
+    // stages onto GPU per image if free VRAM permits, else falls back to ephemeral CPU.
+    bool ondemand_vision = false;
+    std::string ondemand_fname;
+    ggml_backend_dev_t ondemand_gpu_dev = nullptr;
+    mtmd_model_params ondemand_model_params;
+    llama_flash_attn_type ondemand_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    ggml_backend_sched_eval_callback ondemand_cb_eval = nullptr;
+    void * ondemand_cb_eval_user_data = nullptr;
+
+    static bool env_ondemand_enabled() {
+        const char * v = std::getenv("MTMD_ONDEMAND");
+        return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }
+
     // TODO @ngxson : add timings
 
     mtmd_context(const char * mmproj_fname,
@@ -942,7 +957,26 @@ struct mtmd_context {
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
-        ggml_backend_buffer_type_t buft = device
+        if (env_ondemand_enabled()) {
+            const mtmd_model_caps caps = mtmd_model_get_caps(mmproj_fname);
+            if (caps.has_vision && !caps.has_audio && !caps.has_gen_audio) {
+                ondemand_vision            = true;
+                ondemand_fname             = mmproj_fname;
+                ondemand_gpu_dev           = device;
+                ondemand_model_params      = model_params;
+                ondemand_model_params.no_alloc       = false;
+                ondemand_model_params.skip_buf_alloc = false;
+                ondemand_model_params.progress_callback = nullptr;
+                ondemand_model_params.progress_callback_user_data = nullptr;
+                ondemand_flash_attn        = ctx_params.flash_attn_type;
+                ondemand_cb_eval           = ctx_params.cb_eval;
+                ondemand_cb_eval_user_data = ctx_params.cb_eval_user_data;
+
+                model_params.skip_buf_alloc = true;
+            }
+        }
+
+        ggml_backend_buffer_type_t buft = (!ondemand_vision && device)
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
         models = mtmd_model_load(mmproj_fname, model_params, buft);
@@ -959,17 +993,29 @@ struct mtmd_context {
             }
         }
 
-        // no_alloc only measures memory, nothing is computed
-        backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+        // no_alloc only measures memory, nothing is computed; ondemand defers backend & buffer alloc until encode
+        backends = std::make_unique<mtmd_backends>(
+            ondemand_vision ? nullptr : device,
+            (no_alloc || ondemand_vision) ? 1 : ctx_params.n_threads,
+            max_nodes,
+            ctx_params.cb_eval, ctx_params.cb_eval_user_data);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-            /* warmup            */ ctx_params.warmup,
+            /* warmup            */ ondemand_vision ? false : ctx_params.warmup,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
+        }
+        if (ondemand_vision && !no_alloc) {
+            size_t weight_bytes = 0;
+            for (const auto & kv : models.v->mem_weights) {
+                weight_bytes += kv.second;
+            }
+            LOG_INF("%s: on-demand vision mode enabled (0 MiB idle VRAM/RAM; %.2f MiB weights staged on %s per image with CPU fallback)\n",
+                    __func__, weight_bytes / 1024.0 / 1024.0,
+                    ondemand_gpu_dev ? ggml_backend_dev_name(ondemand_gpu_dev) : "CPU");
         }
         if (models.a) {
             ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, sctx_params);
@@ -2624,21 +2670,10 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
-    mtmd_subcontext * sctx = ctx->ctx_v.get();
-    if (!sctx) {
-        LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
-        return 1;
-    }
-
+static int32_t mtmd_encode_with_subctx(mtmd_context * ctx, mtmd_subcontext * sctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
     int n_embd_out = ctx->n_embd_out();
     auto n_tokens_out = image_tokens->n_tokens();
     out_embd.resize((size_t)n_embd_out * n_tokens_out);
-
-    if (image_tokens->is_placeholder()) {
-        LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
-        return 1;
-    }
 
     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
         // the tiles differ in size, encode them one by one
@@ -2663,6 +2698,92 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
         out_embd);
 
     return ok ? 0 : 1;
+}
+
+static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
+    mtmd_subcontext * sctx = ctx->ctx_v.get();
+    if (!sctx) {
+        LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
+        return 1;
+    }
+
+    if (image_tokens->is_placeholder()) {
+        LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
+        return 1;
+    }
+
+    if (ctx->ondemand_vision) {
+        size_t weight_bytes = 0;
+        for (const auto & kv : ctx->models.v->mem_weights) {
+            weight_bytes += kv.second;
+        }
+        size_t max_tok = image_tokens->n_tokens();
+        if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
+            max_tok = 0;
+            for (const auto & entry : image_tokens->batch_f32.entries) {
+                max_tok = std::max<size_t>(max_tok, ctx->models.v->n_output_tokens(&entry));
+            }
+        }
+        // Conservative Flash-Attention compute estimate (~120 MiB @ 1K tok, ~248 MiB @ 2.1K tok measured on Qwen4 ViT)
+        const size_t compute_est = std::max<size_t>(160ULL << 20, max_tok * (160ULL * 1024));
+        size_t headroom_mib = 256;
+        if (const char * h = std::getenv("MTMD_ONDEMAND_HEADROOM_MIB")) {
+            const long v = std::strtol(h, nullptr, 10);
+            if (v >= 0 && v <= 4096) {
+                headroom_mib = (size_t) v;
+            }
+        }
+        const size_t needed_vram = weight_bytes + compute_est + (headroom_mib << 20);
+
+        auto run_ephemeral = [&](ggml_backend_dev_t dev) -> bool {
+            const int64_t t0 = ggml_time_ms();
+            try {
+                ggml_backend_buffer_type_t buft = dev
+                    ? ggml_backend_dev_buffer_type(dev)
+                    : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+                mtmd_models tmp_models = mtmd_model_load(ctx->ondemand_fname.c_str(), ctx->ondemand_model_params, buft);
+                if (!tmp_models.v) {
+                    return false;
+                }
+                const int64_t t_loaded = ggml_time_ms();
+                mtmd_backends tmp_backends(dev, ctx->n_threads, tmp_models.v->max_nodes,
+                                           ctx->ondemand_cb_eval, ctx->ondemand_cb_eval_user_data);
+                mtmd_subctx_params sp {
+                    /* flash_attn_type */ mtmd_to_flash_attn_type(ctx->ondemand_flash_attn),
+                    /* warmup          */ false,
+                };
+                mtmd_subcontext tmp_sctx(*tmp_models.v, tmp_backends, sp);
+                const int32_t rc = mtmd_encode_with_subctx(ctx, &tmp_sctx, image_tokens, out_embd);
+                const int64_t t_done = ggml_time_ms();
+                LOG_INF("%s: on-demand [%s]: %zu tok | load=%lld ms, encode=%lld ms, total=%lld ms (freeing buffers)\n",
+                        __func__, dev ? ggml_backend_dev_name(dev) : "CPU",
+                        (size_t) image_tokens->n_tokens(),
+                        (long long) (t_loaded - t0), (long long) (t_done - t_loaded), (long long) (t_done - t0));
+                return rc == 0;
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: on-demand [%s] failed: %s\n",
+                        __func__, dev ? ggml_backend_dev_name(dev) : "CPU", e.what());
+                return false;
+            }
+        };
+
+        if (ctx->ondemand_gpu_dev != nullptr) {
+            size_t free_vram = 0, total_vram = 0;
+            ggml_backend_dev_memory(ctx->ondemand_gpu_dev, &free_vram, &total_vram);
+            if (free_vram >= needed_vram) {
+                if (run_ephemeral(ctx->ondemand_gpu_dev)) {
+                    return 0;
+                }
+                LOG_WRN("%s: on-demand GPU encode failed; falling back to ephemeral CPU\n", __func__);
+            } else {
+                LOG_WRN("%s: on-demand GPU skipped (free %.1f MiB < needed %.1f MiB for %zu tok); falling back to ephemeral CPU\n",
+                        __func__, free_vram / 1048576.0, needed_vram / 1048576.0, (size_t) image_tokens->n_tokens());
+            }
+        }
+        return run_ephemeral(nullptr) ? 0 : 1;
+    }
+
+    return mtmd_encode_with_subctx(ctx, sctx, image_tokens, out_embd);
 }
 
 static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd);
@@ -5617,11 +5738,15 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
-        std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
-        for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
-            if (m) {
-                for (auto & [dev, size] : m->mem_weights) {
-                    total_mem[dev] += size;
+        // In on-demand vision mode, 0 MiB is held permanently in VRAM/RAM.
+        std::map<ggml_backend_dev_t, size_t> total_mem;
+        if (!ctx->ondemand_vision) {
+            total_mem = ctx->backends->get_mem_compute();
+            for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m) {
+                    for (auto & [dev, size] : m->mem_weights) {
+                        total_mem[dev] += size;
+                    }
                 }
             }
         }

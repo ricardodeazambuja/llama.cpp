@@ -1538,7 +1538,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool skip_buf_alloc = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4545,10 +4545,16 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (!skip_buf_alloc) {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+                if (!model.buf) {
+                    throw std::runtime_error(mtmd_format("%s: failed to allocate model buffer (%.2f MiB)\n",
+                            __func__, total_data_size / 1048576.0));
+                }
+                ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
             // read the weight from file
-            if (!no_alloc) {
+            if (!no_alloc && !skip_buf_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
@@ -4752,7 +4758,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.skip_buf_alloc);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
